@@ -2,13 +2,42 @@ import path from 'node:path';
 import type { Locator, Page, Response } from 'playwright-core';
 import { z } from 'zod';
 import { takeScreenshot } from '../browser/screenshot.js';
-import { diffRows, findText, rowKey, snapshot } from '../flow/inspect.js';
+import { diffRows, findText, rowKey, snapshot, type Row } from '../flow/inspect.js';
 import { mediaTileCentre, mediaTiles } from '../flow/media.js';
 import { sleep } from '../flow/ui.js';
 import { FlowError } from '../lib/errors.js';
 import { defineTool } from '../server/tool.js';
 
 const REGIONS = ['all', 'right', 'bottom-right', 'left'] as const;
+const MAX_WATCHED_REQUESTS = 80;
+const STATIC_ASSET_RE = /\.(js|css|woff2?|png|svg|ico)(\?|$)/;
+
+type InspectAction = 'none' | 'click' | 'hover' | 'press' | 'type' | 'goto';
+type PointerAction = 'click' | 'hover' | 'type';
+
+interface NetworkWatcher {
+  requests: string[];
+  detach: () => void;
+}
+
+export function formatWatchedResponse(res: Pick<Response, 'request' | 'status' | 'headers'>): string | undefined {
+  const req = res.request();
+  const type = res.headers()['content-type'] ?? '';
+  if (STATIC_ASSET_RE.test(req.url()) && !type.startsWith('video/')) return undefined;
+  return `${req.method()} ${res.status()} ${type.split(';')[0] ?? ''} ${req.url().slice(0, 220)}`;
+}
+
+export function attachNetworkWatcher(page: Pick<Page, 'on' | 'off'>, enabled: boolean): NetworkWatcher {
+  const requests: string[] = [];
+  if (!enabled) return { requests, detach: () => undefined };
+  const onResponse = (res: Response): void => {
+    if (requests.length >= MAX_WATCHED_REQUESTS) return;
+    const entry = formatWatchedResponse(res);
+    if (entry) requests.push(entry);
+  };
+  page.on('response', onResponse);
+  return { requests, detach: () => page.off('response', onResponse) };
+}
 
 // Buttons/menu items by text first, then aria-label (icon-only buttons), then any text node
 async function byTextOrLabel(page: Page, pattern: string): Promise<Locator> {
@@ -23,6 +52,80 @@ async function byTextOrLabel(page: Page, pattern: string): Promise<Locator> {
   const byLabel = page.getByLabel(re).first();
   if ((await byLabel.count()) > 0) return byLabel;
   return page.getByText(re).first();
+}
+
+async function actAtCoordinates(page: Page, action: PointerAction, x: number, y: number): Promise<void> {
+  if (action === 'hover') await page.mouse.move(x, y);
+  else await page.mouse.click(x, y);
+}
+
+async function actOnMediaTile(page: Page, action: PointerAction, target: string, before: Row[]): Promise<void> {
+  // Grid <video> elements are lazy (preload=none, not "visible" to Playwright): act on the tile's centre instead
+  const ref = target.slice(6);
+  const tile = (await mediaTiles(page)).find((t) => t.title === ref || t.url.endsWith(ref));
+  const centre = tile ? await mediaTileCentre(page, tile.url) : null;
+  if (!centre) {
+    throw new FlowError('UI_NOT_FOUND', `no media tile for ${target}`, { rows: before.slice(0, 50).map(rowKey) });
+  }
+  await actAtCoordinates(page, action, centre.x, centre.y);
+}
+
+async function actOnElement(page: Page, action: PointerAction, target: string, before: Row[]): Promise<void> {
+  const candidate = await byTextOrLabel(page, target);
+  if ((await candidate.count()) === 0) {
+    throw new FlowError('UI_NOT_FOUND', `no element matches ${target}`, { rows: before.slice(0, 50).map(rowKey) });
+  }
+  if (action === 'hover') await candidate.hover({ timeout: 10_000 });
+  else await candidate.click({ timeout: 10_000 });
+}
+
+async function performPointerAndTypeAction(
+  page: Page,
+  args: {
+    action: PointerAction;
+    target?: string | undefined;
+    at?: [number, number] | undefined;
+    text?: string | undefined;
+  },
+  before: Row[],
+): Promise<void> {
+  if (args.at) {
+    await actAtCoordinates(page, args.action, args.at[0], args.at[1]);
+  } else if (args.action !== 'type' || args.target) {
+    if (!args.target) throw new FlowError('UI_NOT_FOUND', `action=${args.action} needs target or at`);
+    if (args.target.startsWith('media:')) await actOnMediaTile(page, args.action, args.target, before);
+    else await actOnElement(page, args.action, args.target, before);
+  }
+  if (args.action === 'type') {
+    if (!args.text) throw new FlowError('UI_NOT_FOUND', 'action=type needs text');
+    await page.keyboard.type(args.text, { delay: 10 });
+  }
+}
+
+async function performInspectAction(
+  page: Page,
+  args: {
+    action: InspectAction;
+    url?: string | undefined;
+    key?: string | undefined;
+    target?: string | undefined;
+    at?: [number, number] | undefined;
+    text?: string | undefined;
+  },
+  before: Row[],
+): Promise<void> {
+  if (args.action === 'none') return;
+  if (args.action === 'goto') {
+    if (!args.url) throw new FlowError('UI_NOT_FOUND', 'action=goto needs url');
+    await page.goto(args.url, { waitUntil: 'domcontentloaded' });
+    return;
+  }
+  if (args.action === 'press') {
+    if (!args.key) throw new FlowError('UI_NOT_FOUND', 'action=press needs key');
+    await page.keyboard.press(args.key);
+    return;
+  }
+  await performPointerAndTypeAction(page, { ...args, action: args.action }, before);
 }
 
 export const inspect = defineTool({
@@ -77,89 +180,35 @@ export const inspect = defineTool({
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   async run(ctx, args) {
     const page = await ctx.session.ensureConnected();
-    const requests: string[] = [];
-    const onResponse = (res: Response): void => {
-      if (requests.length >= 80) return;
-      const req = res.request();
-      const type = res.headers()['content-type'] ?? '';
-      if (/\.(js|css|woff2?|png|svg|ico)(\?|$)/.test(req.url()) && !type.startsWith('video/')) return;
-      requests.push(`${req.method()} ${res.status()} ${type.split(';')[0] ?? ''} ${req.url().slice(0, 220)}`);
-    };
-    if (args.watch_network) page.on('response', onResponse);
-    const before = await snapshot(page, args.region);
-    if (args.action === 'goto') {
-      if (!args.url) throw new FlowError('UI_NOT_FOUND', 'action=goto needs url');
-      await page.goto(args.url, { waitUntil: 'domcontentloaded' });
-    } else if (args.action === 'press') {
-      if (!args.key) throw new FlowError('UI_NOT_FOUND', 'action=press needs key');
-      await page.keyboard.press(args.key);
-    } else if (args.action === 'click' || args.action === 'hover' || args.action === 'type') {
-      if (args.at) {
-        const [x, y] = args.at;
-        if (args.action === 'hover') await page.mouse.move(x, y);
-        else await page.mouse.click(x, y);
-      } else if (args.action === 'type' && !args.target) {
-        // type into whatever is focused
-      } else {
-        if (!args.target) throw new FlowError('UI_NOT_FOUND', `action=${args.action} needs target or at`);
-        if (args.target.startsWith('media:')) {
-          // Grid <video> elements are lazy (preload=none, not "visible" to Playwright): act on the tile's centre instead
-          const ref = args.target.slice(6);
-          const tile = (await mediaTiles(page)).find((t) => t.title === ref || t.url.endsWith(ref));
-          const centre = tile ? await mediaTileCentre(page, tile.url) : null;
-          if (!centre) {
-            throw new FlowError('UI_NOT_FOUND', `no media tile for ${args.target}`, {
-              rows: before.slice(0, 50).map(rowKey),
-            });
-          }
-          if (args.action === 'hover') await page.mouse.move(centre.x, centre.y);
-          else await page.mouse.click(centre.x, centre.y);
-        } else {
-          const candidate = await byTextOrLabel(page, args.target);
-          if ((await candidate.count()) === 0) {
-            throw new FlowError('UI_NOT_FOUND', `no element matches ${args.target}`, {
-              rows: before.slice(0, 50).map(rowKey),
-            });
-          }
-          if (args.action === 'hover') await candidate.hover({ timeout: 10_000 });
-          else await candidate.click({ timeout: 10_000 });
-        }
-      }
-      if (args.action === 'type') {
-        if (!args.text) throw new FlowError('UI_NOT_FOUND', 'action=type needs text');
-        await page.keyboard.type(args.text, { delay: 10 });
-      }
+    const watcher = attachNetworkWatcher(page, args.watch_network);
+    let before: Row[];
+    try {
+      before = await snapshot(page, args.region);
+      await performInspectAction(page, args, before);
+      await sleep(args.settle_ms);
+    } finally {
+      watcher.detach();
     }
-    await sleep(args.settle_ms);
     const after = await snapshot(page, args.region);
     const { added, removed } = diffRows(before, after);
-    const result: {
-      url: string;
-      before_count: number;
-      added: string[];
-      removed: string[];
-      rows: string[];
-      matches?: string[];
-      media?: string[];
-      requests?: string[];
-      screenshot?: string;
-    } = { url: page.url(), before_count: before.length, added, removed, rows: after.slice(0, 300).map(rowKey) };
-    if (args.watch_network) {
-      page.off('response', onResponse);
-      result.requests = requests;
-    }
-    if (args.find) {
-      result.matches = (await findText(page, args.find, args.region)).map(
-        (m) => `${m.tag}|${m.text}|@${m.x},${m.y} ${m.w}x${m.h}`,
-      );
-    }
-    if (args.media) {
-      result.media = (await mediaTiles(page)).map((t) => `${t.index}|${t.kind}|${t.title}`);
-    }
-    if (args.screenshot) {
-      const file = await takeScreenshot(page, path.join(ctx.config.stateDir, 'screenshots'), `inspect-${args.action}`);
-      if (file) result.screenshot = file;
-    }
-    return result;
+    const matches = args.find
+      ? (await findText(page, args.find, args.region)).map((m) => `${m.tag}|${m.text}|@${m.x},${m.y} ${m.w}x${m.h}`)
+      : undefined;
+    const media = args.media ? (await mediaTiles(page)).map((t) => `${t.index}|${t.kind}|${t.title}`) : undefined;
+    const screenshot = args.screenshot
+      ? ((await takeScreenshot(page, path.join(ctx.config.stateDir, 'screenshots'), `inspect-${args.action}`)) ??
+        undefined)
+      : undefined;
+    return {
+      url: page.url(),
+      before_count: before.length,
+      added,
+      removed,
+      rows: after.slice(0, 300).map(rowKey),
+      ...(matches ? { matches } : {}),
+      ...(media ? { media } : {}),
+      ...(args.watch_network ? { requests: watcher.requests } : {}),
+      ...(screenshot ? { screenshot } : {}),
+    };
   },
 });
